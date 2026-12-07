@@ -24,27 +24,7 @@ def utc_now() -> str:
 class DatabaseManager:
     """Own the current, map-specific Wi-Fi estimate database."""
 
-    def __init__(self, db_path: str, *, read_only: bool = False):
-        self.db_path = str(Path(db_path).expanduser().resolve())
-        if read_only:
-            self.conn = sqlite3.connect(
-                Path(self.db_path).as_uri() + "?mode=ro", uri=True, timeout=2.0
-            )
-            self.conn.row_factory = sqlite3.Row
-            return
-        Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(self.db_path, timeout=10.0)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.execute("PRAGMA foreign_keys=ON")
-        self._setup_database()
-
-    def close(self) -> None:
-        self.conn.close()
-
-    def _setup_database(self) -> None:
-        self.conn.executescript(
-            """
+    _SCHEMA = """
             CREATE TABLE IF NOT EXISTS collection_runs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 started_at TEXT NOT NULL,
@@ -152,8 +132,94 @@ class DatabaseManager:
             CREATE INDEX IF NOT EXISTS wifi_surveys_map_time
                 ON wifi_surveys(map_id, measured_at);
             """
-        )
+
+    def __init__(self, db_path: str, *, read_only: bool = False):
+        self.db_path = str(Path(db_path).expanduser().resolve())
+        if read_only:
+            self.conn = sqlite3.connect(
+                Path(self.db_path).as_uri() + "?mode=ro", uri=True, timeout=2.0
+            )
+            self.conn.row_factory = sqlite3.Row
+            return
+        Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(self.db_path, timeout=10.0)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA foreign_keys=ON")
+        self._setup_database()
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def _is_legacy_schema(self) -> bool:
+        """True for a pre-collection-run database (maps table without run_id)."""
+        columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(maps)")}
+        return bool(columns) and "run_id" not in columns
+
+    def _migrate_legacy_schema(self) -> None:
+        """Upgrade a pre-collection-run database in place, keeping all data.
+
+        Legacy maps become members of the persistent standalone run 0 (saved
+        map, hardware Wi-Fi), which is exactly what register_map() uses for
+        direct node launches. A byte-for-byte backup is written first.
+        """
+        backup_path = f"{self.db_path}.pre-runs-migration.bak"
+        if not Path(backup_path).exists():
+            with sqlite3.connect(backup_path) as backup:
+                self.conn.backup(backup)
+            backup.close()
+        legacy_tables = ("maps", "wifi_cells", "wifi_surveys")
+        self.conn.execute("PRAGMA foreign_keys=OFF")
+        try:
+            self.conn.execute("BEGIN IMMEDIATE")
+            if not self._is_legacy_schema():  # another process migrated first
+                self.conn.rollback()
+                return
+            for index in ("wifi_cells_map_time", "wifi_surveys_map_time"):
+                self.conn.execute(f"DROP INDEX IF EXISTS {index}")
+            for table in legacy_tables:
+                self.conn.execute(f"ALTER TABLE {table} RENAME TO legacy_{table}")
+            for statement in self._schema_statements():
+                self.conn.execute(statement)
+            self.conn.execute(
+                "INSERT INTO collection_runs(id,started_at,map_source,wifi_source,temporary)"
+                " VALUES (0, COALESCE((SELECT MIN(captured_at) FROM legacy_maps), ?),"
+                " 'saved', 'hardware', 0)",
+                (utc_now(),),
+            )
+            for table in legacy_tables:
+                new_columns = {row["name"] for row in self.conn.execute(f"PRAGMA table_info({table})")}
+                old_columns = [row["name"] for row in self.conn.execute(f"PRAGMA table_info(legacy_{table})")
+                               if row["name"] in new_columns]
+                names = ", ".join(old_columns)
+                if table == "maps":
+                    self.conn.execute(
+                        f"INSERT INTO maps (run_id, revision, {names}) SELECT 0, 1, {names} FROM legacy_maps"
+                    )
+                else:
+                    self.conn.execute(f"INSERT INTO {table} ({names}) SELECT {names} FROM legacy_{table}")
+            for table in reversed(legacy_tables):
+                self.conn.execute(f"DROP TABLE legacy_{table}")
+            problems = self.conn.execute("PRAGMA foreign_key_check").fetchall()
+            if problems:
+                raise sqlite3.IntegrityError(f"Migration left {len(problems)} dangling references")
+            self.conn.commit()
+        except BaseException:
+            self.conn.rollback()
+            raise
+        finally:
+            self.conn.execute("PRAGMA foreign_keys=ON")
+
+    def _setup_database(self) -> None:
+        if self._is_legacy_schema():
+            self._migrate_legacy_schema()
+        for statement in self._schema_statements():
+            self.conn.execute(statement)
         self.conn.commit()
+
+    @staticmethod
+    def _schema_statements() -> list[str]:
+        return [statement.strip() for statement in DatabaseManager._SCHEMA.split(";") if statement.strip()]
 
     def start_run(self, map_source="saved", wifi_source="hardware", temporary=None, cell_size=.25) -> int:
         """Clean the previous disposable run exactly once, at suite startup."""
